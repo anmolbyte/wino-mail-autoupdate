@@ -18,8 +18,14 @@ foreach ($file in $csFiles) {
     if ($file.Name -match '(Store|Entitlement|Subscription|License|Billing|Plan).*\.cs$') {
         $updated = [regex]::Replace(
             $updated,
-            '(public\s+(?:async\s+)?Task<bool>\s+(?:HasProductAsync|HasUnlimitedAccountsAsync|HasEntitlementAsync)\s*\([^)]*\)\s*\{)',
-            "`$1`n        return true; // Patched by personal auto-builder`n",
+            '(public\s+async\s+Task<bool>\s+(?:HasProductAsync|HasUnlimitedAccountsAsync|HasEntitlementAsync)\s*\([^)]*\)\s*\{)',
+            "`$1`n#pragma warning disable CS0162`n        return true; // Patched by personal auto-builder`n",
+            [System.Text.RegularExpressions.RegexOptions]::Singleline
+        )
+        $updated = [regex]::Replace(
+            $updated,
+            '(public\s+Task<bool>\s+(?:HasProductAsync|HasUnlimitedAccountsAsync|HasEntitlementAsync)\s*\([^)]*\)\s*\{)',
+            "`$1`n#pragma warning disable CS0162`n        return Task.FromResult(true); // Patched by personal auto-builder`n",
             [System.Text.RegularExpressions.RegexOptions]::Singleline
         )
         $updated = [regex]::Replace(
