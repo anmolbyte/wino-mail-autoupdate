@@ -1,0 +1,176 @@
+name: Sync & Build Wino Mail (Unlimited Accounts)
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional upstream tag override (leave blank for latest)"
+        required: false
+        default: ""
+      force:
+        description: "Force rebuild even if this tag already exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: "bkaankose/Wino-Mail"
+  PACKAGE_NAME: "Personal.WinoMail.Custom"
+  CERT_PUBLISHER: "CN=WinoMailPersonal"
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Compare latest upstream release vs. this repo
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          FORCE_BUILD: ${{ github.event.inputs.force }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            UPSTREAM_TAG="$INPUT_TAG"
+          else
+            UPSTREAM_TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
+          fi
+
+          if [ -z "$UPSTREAM_TAG" ] || [ "$UPSTREAM_TAG" = "null" ]; then
+            echo "Could not resolve upstream release tag." >&2
+            exit 1
+          fi
+
+          CURRENT_TAG=$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 1 --json tagName --jq '.[0].tagName // ""')
+          echo "Upstream: $UPSTREAM_TAG | Current: ${CURRENT_TAG:-<none>}"
+
+          echo "tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          if [ "$UPSTREAM_TAG" != "$CURRENT_TAG" ] || [ "$FORCE_BUILD" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-release:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: windows-latest
+    env:
+      UPSTREAM_TAG: ${{ needs.check-upstream.outputs.tag }}
+    steps:
+      - name: Checkout automation repo
+        uses: actions/checkout@v6
+        with:
+          path: meta
+
+      - name: Checkout upstream Wino Mail at release tag
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.check-upstream.outputs.tag }}
+          path: upstream
+
+      - name: Apply dynamic unlimited-accounts patch
+        shell: pwsh
+        run: pwsh -NoProfile -File meta/scripts/patch-unlimited.ps1 -UpstreamRoot upstream
+
+      - name: Setup .NET SDK from upstream global.json
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: upstream/global.json
+
+      - name: Stamp fixed package identity, publisher, and version
+        shell: pwsh
+        run: |
+          $manifestPath = (Resolve-Path "upstream/src/Wino.Mail.WinUI/Package.appxmanifest").Path
+          $clean = ($env:UPSTREAM_TAG -replace '^v', '') -replace '-.*$', ''
+          $parts = @($clean.Split('.') | Where-Object { $_ -match '^\d+$' })
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $msixVersion = ($parts[0..3] -join '.')
+
+          [xml]$manifest = Get-Content -Raw -Path $manifestPath
+          $manifest.Package.Identity.Name = $env:PACKAGE_NAME
+          $manifest.Package.Identity.Publisher = $env:CERT_PUBLISHER
+          $manifest.Package.Identity.Version = $msixVersion
+          $manifest.Save($manifestPath)
+
+      - name: Build unsigned Release x64 MSIX
+        shell: pwsh
+        run: |
+          dotnet build upstream/src/Wino.Mail.WinUI/Wino.Mail.WinUI.csproj `
+            -c Release `
+            -p:Platform=x64 `
+            -p:RuntimeIdentifier=win-x64 `
+            -p:GenerateAppxPackageOnBuild=true `
+            -p:AppxPackageSigningEnabled=false `
+            -p:NuGetAudit=false
+
+      - name: Sign MSIX and generate .appinstaller feed
+        shell: pwsh
+        env:
+          SIGN_CERT_BASE64: ${{ secrets.SIGN_CERT_BASE64 }}
+          SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msixSource = Get-ChildItem -Path "upstream/src/Wino.Mail.WinUI" -Recurse -Filter "*.msix" |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $msixSource) { throw "No .msix package was generated." }
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($msixSource.FullName)
+          try {
+            $reader = New-Object System.IO.StreamReader($zip.GetEntry("AppxManifest.xml").Open())
+            [xml]$built = $reader.ReadToEnd()
+            $reader.Close()
+          } finally { $zip.Dispose() }
+
+          $builtName      = $built.Package.Identity.Name
+          $builtPublisher = $built.Package.Identity.Publisher
+          $builtVersion   = $built.Package.Identity.Version
+          $msixFileName   = "WinoMail_${builtVersion}_x64.msix"
+          $msixTarget     = Join-Path (Resolve-Path "dist").Path $msixFileName
+          Copy-Item -Path $msixSource.FullName -Destination $msixTarget -Force
+
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+
+          $tempPfx = Join-Path $env:RUNNER_TEMP "signing.pfx"
+          try {
+            [IO.File]::WriteAllBytes($tempPfx, [Convert]::FromBase64String($env:SIGN_CERT_BASE64))
+            & $signtool sign /fd SHA256 /f $tempPfx /p $env:SIGN_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $msixTarget
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+          } finally {
+            if (Test-Path $tempPfx) { Remove-Item $tempPfx -Force }
+          }
+
+          $template = Get-Content -Raw -Path "meta/templates/WinoMail.appinstaller.tmpl"
+          $rendered = $template `
+            -replace '\{\{VERSION\}\}', $builtVersion `
+            -replace '\{\{PACKAGE_NAME\}\}', $builtName `
+            -replace '\{\{PUBLISHER\}\}', $builtPublisher `
+            -replace '\{\{REPO\}\}', $env:GITHUB_REPOSITORY `
+            -replace '\{\{TAG\}\}', $env:UPSTREAM_TAG `
+            -replace '\{\{MSIX_NAME\}\}', $msixFileName
+
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist").Path "WinoMail.appinstaller"), $rendered, (New-Object System.Text.UTF8Encoding($false)))
+          "MSIX_FILE=$msixTarget" >> $env:GITHUB_ENV
+          "APPINSTALLER_FILE=$((Resolve-Path 'dist/WinoMail.appinstaller').Path)" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "$env:UPSTREAM_TAG" --repo "$env:GITHUB_REPOSITORY" --yes 2>$null
+          $global:LASTEXITCODE = 0
+          gh release create "$env:UPSTREAM_TAG" "$env:MSIX_FILE" "$env:APPINSTALLER_FILE" `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --title "Wino Mail $env:UPSTREAM_TAG (Custom)" `
+            --notes "Automated personal build of upstream Wino Mail $env:UPSTREAM_TAG."

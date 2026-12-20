@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AppInstaller
+    xmlns="http://schemas.microsoft.com/appx/appinstaller/2021"
+    Version="{{VERSION}}"
+    Uri="https://github.com/{{REPO}}/releases/latest/download/WinoMail.appinstaller">
+
+  <MainPackage
+      Name="{{PACKAGE_NAME}}"
+      Publisher="{{PUBLISHER}}"
+      Version="{{VERSION}}"
+      ProcessorArchitecture="x64"
+      Uri="https://github.com/{{REPO}}/releases/download/{{TAG}}/{{MSIX_NAME}}" />
+
+  <UpdateSettings>
+    <OnLaunch HoursBetweenUpdateChecks="6" ShowPrompt="true" />
+    <AutomaticBackgroundTask />
+  </UpdateSettings>
+
+</AppInstaller>
