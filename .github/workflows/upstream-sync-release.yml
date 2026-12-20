@@ -108,6 +108,9 @@ jobs:
             -p:Platform=x64 `
             -p:RuntimeIdentifier=win-x64 `
             -p:GenerateAppxPackageOnBuild=true `
+            -p:AppxBundle=Never `
+            -p:AppxBundlePlatforms=x64 `
+            -p:UapAppxPackageBuildMode=SideloadOnly `
             -p:AppxPackageSigningEnabled=false `
             -p:NuGetAudit=false
 
